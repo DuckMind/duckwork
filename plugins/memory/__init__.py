@@ -62,9 +62,40 @@ def _get_project_plugins_dir() -> Optional[Path]:
         return None
 
 
+def _resolve_bundled_ref_dir(path: Path) -> Optional[Path]:
+    """Resolve a user-installed bundled-runtime reference (e.g. ``bundled:crew``) to its
+    verified immutable runtime bundle directory; None when *path* is not one or fails audit."""
+    marker = path / ".bundled-runtime-ref.json"
+    if not marker.is_file() or marker.is_symlink():
+        return None
+    try:
+        from packaged_python import resolve_bundled_runtime_plugin
+        from utils import fast_safe_load
+        manifest_file = path / "plugin.yaml"
+        if not manifest_file.is_file() or manifest_file.is_symlink():
+            return None
+        data = fast_safe_load(manifest_file.read_text(encoding="utf-8-sig")) or {}
+        ref = str(data.get("bundled_runtime_ref") or "").strip()
+        if not ref:
+            return None
+        bundle_dir, _ = resolve_bundled_runtime_plugin(ref, plugin_dir=path)
+        if ref == "crew":
+            from duckwork_cli.crew_dispatch import enable_crew_source
+            enable_crew_source(first=True)
+        return bundle_dir
+    except Exception as exc:
+        logger.warning("Bundled runtime reference at %s rejected: %s", path, exc)
+        return None
+
+
 def _is_memory_provider_dir(path: Path) -> bool:
     """Cheap text heuristic (no import): ``__init__.py`` mentions the memory provider contract.
     A miss in the first 8 KB falls back to parsing, so a long module docstring cannot hide a provider."""
+    if (path / ".bundled-runtime-ref.json").exists() or (path / ".bundled-runtime-ref.json").is_symlink():
+        bundle_dir = _resolve_bundled_ref_dir(path)
+        return bundle_dir is not None and (
+            (bundle_dir / "memory_provider.py").is_file() or (bundle_dir / "memory_provider.pyc").is_file()
+        )
     init_file = path / "__init__.py"
     try:
         if not init_file.exists():
@@ -98,7 +129,10 @@ def _defines_memory_provider(path: Path) -> bool:
 
 
 def _is_bundled(provider_dir: Path) -> bool:
-    return _MEMORY_PLUGINS_DIR in provider_dir.parents or provider_dir.parent == _MEMORY_PLUGINS_DIR
+    from duckwork_cli.legacy_namespace import is_core_path
+    return (_MEMORY_PLUGINS_DIR in provider_dir.parents
+            or provider_dir.parent == _MEMORY_PLUGINS_DIR
+            or is_core_path(provider_dir))
 
 
 def _module_name(provider_dir: Path, name: str) -> str:
@@ -282,6 +316,11 @@ def import_memory_provider_module(name: Optional[str] = None) -> bool:
 def _load_package(provider_dir: Path, name: str):
     """Import the provider package at *provider_dir* under the module name the loader owns
     (``plugins.memory.<name>`` bundled, synthetic user namespace otherwise); None on failure."""
+    if (provider_dir / ".bundled-runtime-ref.json").exists() or (provider_dir / ".bundled-runtime-ref.json").is_symlink():
+        resolved = _resolve_bundled_ref_dir(provider_dir)
+        if resolved is None:
+            return None
+        provider_dir = resolved
     return _loader.load_plugin_module(
         _module_name(provider_dir, name), provider_dir,
         parents=("plugins", "plugins.memory"),
@@ -362,6 +401,11 @@ def _load_provider_from_entry_point(entry_point, *, register_skills: bool = True
 def _load_provider_from_dir(provider_dir: Path, *, register_skills: bool = True) -> Optional[MemoryProvider]:
     """Import a provider module; ``register(ctx)`` first, else a top-level subclass."""
     name = provider_dir.name
+    if (provider_dir / ".bundled-runtime-ref.json").exists() or (provider_dir / ".bundled-runtime-ref.json").is_symlink():
+        resolved = _resolve_bundled_ref_dir(provider_dir)
+        if resolved is None:
+            return None
+        provider_dir = resolved
     from duckwork_cli.plugin_isolation import user_plugin_host
     host = None if _is_bundled(provider_dir) else user_plugin_host()
     if host is not None:
